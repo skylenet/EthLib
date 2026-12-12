@@ -3,6 +3,8 @@ Compute the restated PQ pin allowance of pq-orbit-swarm task 319's follow-up on 
 EthLib PR 69's reserve table, against the vote margin.
 
 `python3 pin_allowance.py > pin_allowance.md` writes the committed output.
+`python3 pin_allowance.py block-bound > block_bound.md` writes pq-orbit-swarm task 327's pricing
+of the per-block whistleblower bound.
 Every amount is an exact integer in Gwei, printed in ETH.
 The figures are maximum-count: every epoch end that a branch can cross is charged.
 The rows are stress rows, not reachable witnesses.
@@ -31,8 +33,13 @@ def per_increment(total):
     return INC * 64 // isqrt(total)
 
 
-def group(count, effective, actual=None, cap=None, scale=1, attester=1):
-    """A set of `count` equal validators; balances in ETH, the actual balance in Gwei."""
+def group(count, effective, actual=None, cap=None, scale=1, attester=1, pin=None):
+    """
+    A set of `count` equal validators; balances in ETH, the actual balance in Gwei.
+
+    `pin` is the orbit scale of the pin-only end reserve of pq-orbit-swarm task 324's option (i),
+    which scales every member of the end's previous orbit; it defaults to `scale`.
+    """
     actual = effective * GWEI if actual is None else actual
     return {
         "n": count,
@@ -41,18 +48,45 @@ def group(count, effective, actual=None, cap=None, scale=1, attester=1):
         "cap": (cap or effective) * GWEI,
         "scale": scale,
         "att": attester,
+        "pin": scale if pin is None else pin,
     }
 
 
 def quorum_reserve(groups, churn, core_joining, n_p=SLOTS):
     """`quorumReserve` from PQ: `2 · gain + 3 · loss`, at `nP = n_p` blocks counted."""
+    gain, loss = gain_loss(groups, churn, core_joining, n_p)
+    return 2 * gain + 3 * loss
+
+
+# The PQ slashing caps of pq-orbit-swarm task 327, mainnet.
+WHISTLEBLOWER_REWARD_QUOTIENT = 4096
+MAX_EFFECTIVE_BALANCE_PQ = 8192 * GWEI
+MAX_PROPOSER_SLASHINGS = 16
+MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK = 128
+# An attester slashing slashes only keys in both of its attestations, so each costs two signatures.
+SLASHED_PER_BLOCK = MAX_PROPOSER_SLASHINGS + MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK // 2
+
+
+def block_whistleblower(n_p, slashed=SLASHED_PER_BLOCK):
+    """The per-block bound on `n_p` PQ blocks' whistleblower and proposer shares, in Gwei."""
+    return n_p * slashed * (MAX_EFFECTIVE_BALANCE_PQ // WHISTLEBLOWER_REWARD_QUOTIENT)
+
+
+def gain_loss(groups, churn, core_joining, n_p=SLOTS, pin=False, block=None):
+    """
+    The `gain` and `loss` of `quorumReserve` from PQ, at `nP = n_p` blocks counted.
+
+    `pin` reads the pin-only orbit scale. `block`, if set, is the number of keys a PQ block
+    can slash, and the whistleblower term is the smaller of the stake and per-block bounds.
+    """
     stake = sum(g["n"] * g["eff"] for g in groups)
     rate = per_increment(stake)
     crossing = credit_max = falls = proposer = 0
     for g in groups:
         base = g["eff"] // INC * rate
+        scale = g["pin"] if pin else g["scale"]
         # The PQ flags weigh 56 of 64, scaled by the orbit factor.
-        credit = base * g["scale"] * 56 // 64
+        credit = base * scale * 56 // 64
         credit_max = max(credit_max, credit)
         if g["eff"] < g["cap"]:
             top = g["act"] + credit
@@ -61,12 +95,14 @@ def quorum_reserve(groups, churn, core_joining, n_p=SLOTS):
         elif UPWARD_BAND < credit:
             crossing += g["n"] * credit
         # The base penalty and the inactivity term at score 0.
-        penalty = base * g["scale"] + g["eff"] * 4 // (4 * 16777216)
+        penalty = base * scale + g["eff"] * 4 // (4 * 16777216)
         low = min(g["act"], g["eff"]) - penalty
         if not g["eff"] <= low + DOWNWARD_BAND:
             falls += g["n"] * (g["eff"] - (low - low % INC))
         proposer += g["n"] * base * g["att"]
-    whistleblower = stake // 4096
+    whistleblower = stake // WHISTLEBLOWER_REWARD_QUOTIENT
+    if block is not None:
+        whistleblower = min(whistleblower, block_whistleblower(n_p, block))
     transfers = churn + proposer + whistleblower
     # 16 pending deposits, 32 proposers; 16 withdrawals and 2 consolidation requests per payload.
     debited = 18 * n_p
@@ -75,7 +111,7 @@ def quorum_reserve(groups, churn, core_joining, n_p=SLOTS):
     )
     mask = min(proposer, 8 * (8192 - 32) * GWEI)
     loss = falls + n_p * (INC + 2 * DOWNWARD_BAND) + mask
-    return 2 * gain + 3 * loss
+    return gain, loss
 
 
 N = 1_062_500
@@ -175,6 +211,115 @@ def eth(gwei):
     return f"{sign}{whole:,}.{frac:09d}"
 
 
+def churn_gloas(attesting):
+    """`depositChurnLimit` from Gloas on mainnet, at an attesting total in Gwei."""
+    churn = min(256 * GWEI, max(128 * GWEI, attesting // 32768))
+    return churn - churn % INC
+
+
+def free_seat_layout(balance, orbits):
+    """
+    The free seat with a full previous orbit of 2,048 keys at `balance` ETH, as pq-orbit-swarm
+    task 324 repriced it (comment 7656720504): the 6,143 × 160 ETH core and its 8,192 ETH
+    entrant, which the current orbit holds with 2,047 keys at `balance`. With one orbit those
+    are previous-orbit keys; with two orbits they are other keys. `⌈C / K⌉ = 2` in both.
+    """
+    groups = [group(6143, 160), group(1, 8192, attester=2)]
+    if orbits == 1:
+        groups.append(group(2048, balance, attester=2, pin=2))
+    else:
+        groups += [group(2048, balance, attester=2, pin=2), group(2047, balance, attester=2)]
+    attesting = (6143 * 160 + 8192 + 2047 * balance) * GWEI
+    return groups, churn_gloas(attesting)
+
+
+def shape_b(gain, loss, depth):
+    """Today's allowance: `max 1 (2d − 3)` end reserves of `2 · gain + 3 · loss`."""
+    return max(1, 2 * depth - 3) * (2 * gain + 3 * loss)
+
+
+def shape_a(gain, loss, depth, call):
+    """Task 324's per-branch weights: A crosses d − 2 ends, B crosses d − 1, floored at `call`."""
+    return max(call, (depth - 2) * (2 * gain + 4 * loss) + (depth - 1) * (3 * gain + 2 * loss))
+
+
+def block_bound_rows():
+    """Each row's name, groups, churn, `coreJoining`, C0 and turnover: PR 69's, then task 324's."""
+    rows = [(name, *rest) for name, *rest in ROWS]
+    for orbits in (1, 2):
+        for balance in (32, 2048, 8192):
+            groups, churn = free_seat_layout(balance, orbits)
+            label = "one orbit" if orbits == 1 else "two orbits"
+            rows.append(
+                (
+                    f"Free seat, {label} of {balance:,} ETH",
+                    groups,
+                    churn,
+                    8192 * GWEI,
+                    982_880,
+                    8192,
+                )
+            )
+    return rows
+
+
+def block_bound(slashed=SLASHED_PER_BLOCK):
+    """Print the free seat and PR 69 rows before and after the per-block whistleblower bound."""
+    out = [
+        "# The per-block whistleblower bound on the PQ pin (pq-orbit-swarm task 327)",
+        "",
+        "Output of `pin_allowance.py block-bound`. ETH, exact to the Gwei, maximum-count, steady.",
+        f"A PQ block slashes at most {slashed} keys and credits at most"
+        f" {eth(block_whistleblower(1, slashed))} ETH;"
+        f" a full-epoch end at most {eth(block_whistleblower(SLOTS, slashed))} ETH.",
+        "Before: `active stake / WHISTLEBLOWER_REWARD_QUOTIENT`. After: the smaller of that and"
+        " the per-block bound.",
+        "(b) is today's allowance; (a)+(i) is task 324's ruled shape with the pin-only"
+        " orbit scale.",
+        "",
+        "| Row | Shape | d | Whistleblower before | after | Slack 80% before | after |"
+        " Slack 90% before | after | Status change |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    flips = []
+    for name, groups, churn, joining, core, turnover in block_bound_rows():
+        stake = sum(g["n"] * g["eff"] for g in groups)
+        wb = (stake // WHISTLEBLOWER_REWARD_QUOTIENT,)
+        wb += (min(wb[0], block_whistleblower(SLOTS, slashed)),)
+        for shape in ("(b)", "(a)+(i)"):
+            for depth in (4, 2):
+                fixed = (core_charge(depth) + turnover) * GWEI
+                cells = {}
+                for after in (False, True):
+                    block = slashed if after else None
+                    gain, loss = gain_loss(groups, churn, joining, block=block)
+                    if shape == "(b)":
+                        allow = shape_b(gain, loss, depth)
+                    else:
+                        pin_gain, pin_loss = gain_loss(
+                            groups, churn, joining, pin=True, block=block
+                        )
+                        allow = shape_a(pin_gain, pin_loss, depth, 2 * gain + 3 * loss)
+                    for share in (Fraction(8, 10), Fraction(9, 10)):
+                        cells[share, after] = (3 * share - 2) * core * GWEI - allow - fixed
+                changed = [
+                    f"{int(share * 100)}%"
+                    for share in (Fraction(8, 10), Fraction(9, 10))
+                    if (cells[share, False] >= 0) != (cells[share, True] >= 0)
+                ]
+                flips += [(name, shape, depth, c) for c in changed]
+                out.append(
+                    f"| {name} | {shape} | {depth} | {eth(wb[0])} | {eth(wb[1])} | "
+                    + " | ".join(
+                        eth(cells[share, after])
+                        for share in (Fraction(8, 10), Fraction(9, 10))
+                        for after in (False, True)
+                    )
+                    + f" | {', '.join(changed) or 'none'} |"
+                )
+    return out, flips
+
+
 def main():
     """Print the table."""
     assert core_charge(4) == 251_904 and core_charge(2) == 203_776
@@ -216,5 +361,39 @@ def main():
     print("\n".join(out))
 
 
+# Task 324's repriced free seat at d4 / 80% under (a)+(i), in Gwei.
+# Its comments 7656720504 and 7656734273.
+TASK_324 = {
+    (1, 32): 10_564_815_878_292,
+    (1, 2048): -3_036_238_304_364,
+    (1, 8192): -44_472_835_112_300,
+    (2, 32): 10_355_044_555_480,
+    (2, 2048): -16_421_120_899_820,
+    (2, 8192): -97_864_856_006_764,
+}
+
+
+def main_block_bound():
+    """Print the per-block table, after checking the model against task 324's figures."""
+    for (orbits, balance), expected in TASK_324.items():
+        groups, churn = free_seat_layout(balance, orbits)
+        gain, loss = gain_loss(groups, churn, 8192 * GWEI)
+        pin_gain, pin_loss = gain_loss(groups, churn, 8192 * GWEI, pin=True)
+        allow = shape_a(pin_gain, pin_loss, 4, 2 * gain + 3 * loss)
+        slack = Fraction(4, 10) * 982_880 * GWEI - allow - (core_charge(4) + 8192) * GWEI
+        assert slack == expected, (orbits, balance)
+    out, flips = block_bound()
+    out += ["", f"Rows that change status: {len(flips)}."]
+    # "One key per counted signature, plus the proposer slashings" is looser and flips none either.
+    _, loose = block_bound(MAX_PROPOSER_SLASHINGS + MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK)
+    out.append(
+        f"With {MAX_PROPOSER_SLASHINGS + MAX_ATTESTER_SLASHING_SIGNATURES_PER_BLOCK}"
+        f" keys per block instead: {len(loose)}."
+    )
+    print("\n".join(out))
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+
+    main_block_bound() if sys.argv[1:] == ["block-bound"] else main()
