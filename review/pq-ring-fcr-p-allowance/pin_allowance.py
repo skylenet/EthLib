@@ -72,12 +72,13 @@ def block_whistleblower(n_p, slashed=SLASHED_PER_BLOCK):
     return n_p * slashed * (MAX_EFFECTIVE_BALANCE_PQ // WHISTLEBLOWER_REWARD_QUOTIENT)
 
 
-def gain_loss(groups, churn, core_joining, n_p=SLOTS, pin=False, block=None):
+def gain_loss(groups, churn, core_joining, n_p=SLOTS, pin=False, block=None, cap=None):
     """
     The `gain` and `loss` of `quorumReserve` from PQ, at `nP = n_p` blocks counted.
 
     `pin` reads the pin-only orbit scale. `block`, if set, is the number of keys a PQ block
     can slash, and the whistleblower term is the smaller of the stake and per-block bounds.
+    `cap`, if set, caps a block's whistleblower reward in Gwei, the same way.
     """
     stake = sum(g["n"] * g["eff"] for g in groups)
     rate = per_increment(stake)
@@ -103,6 +104,8 @@ def gain_loss(groups, churn, core_joining, n_p=SLOTS, pin=False, block=None):
     whistleblower = stake // WHISTLEBLOWER_REWARD_QUOTIENT
     if block is not None:
         whistleblower = min(whistleblower, block_whistleblower(n_p, block))
+    if cap is not None:
+        whistleblower = min(whistleblower, n_p * cap)
     transfers = churn + proposer + whistleblower
     # 16 pending deposits, 32 proposers; 16 withdrawals and 2 consolidation requests per payload.
     debited = 18 * n_p
@@ -397,7 +400,66 @@ def main_block_bound():
     print("\n".join(out))
 
 
+# Protocol candidates for the whistleblower reward from PQ, as a cap per block in Gwei.
+CANDIDATES = [
+    ("(1) zero", 0),
+    ("(2) 32 ETH per block", 32 * GWEI),
+    ("(2′) 1,032.4 ETH per end", 1_032_400_000_000 // SLOTS),
+]
+
+
+def main_candidates():
+    """Print the free seat under each whistleblower candidate, on shape (a) with option (i)."""
+    grid = [(4, Fraction(8, 10)), (4, Fraction(9, 10)), (2, Fraction(8, 10)), (2, Fraction(9, 10))]
+    head = " | ".join(f"d{d} / {int(share * 100)}%" for d, share in grid)
+    out = [
+        "# Whistleblower reward candidates from PQ on the free seat (pq-orbit-swarm task 327)",
+        "",
+        "Output of `pin_allowance.py candidates`. ETH, exact to the Gwei,"
+        " shape (a) with option (i).",
+        "Each cell is `landed → candidate`; ⇄ marks a sign change. Only the whistleblower term of",
+        "`gain` changes: the reward is the smaller of the landed stake term and the cap per block.",
+        "",
+        f"| Layout | Whistleblower per end | Candidate | {head} |",
+        "|---|---:|---|" + "---:|" * len(grid),
+    ]
+    flips = []
+    for orbits in (1, 2):
+        for balance in (32, 2048, 8192):
+            groups, churn = free_seat_layout(balance, orbits)
+            label = f"{'one orbit' if orbits == 1 else 'two orbits'} of {balance:,} ETH"
+            stake = sum(g["n"] * g["eff"] for g in groups)
+
+            def slack(depth, share, cap, groups=groups, churn=churn):
+                gain, loss = gain_loss(groups, churn, 8192 * GWEI, cap=cap)
+                pin_gain, pin_loss = gain_loss(groups, churn, 8192 * GWEI, pin=True, cap=cap)
+                allow = shape_a(pin_gain, pin_loss, depth, 2 * gain + 3 * loss)
+                fixed = (core_charge(depth) + 8192) * GWEI
+                return (3 * share - 2) * 982_880 * GWEI - allow - fixed
+
+            for name, cap in CANDIDATES:
+                cells = []
+                for depth, share in grid:
+                    before, after = slack(depth, share, None), slack(depth, share, cap)
+                    mark = ""
+                    if (before >= 0) != (after >= 0):
+                        mark = " ⇄"
+                        flips.append((label, name, depth, share))
+                    cells.append(f"{eth(before)} → {eth(after)}{mark}")
+                wb = stake // WHISTLEBLOWER_REWARD_QUOTIENT
+                out.append(
+                    f"| {label} | {eth(wb)} → {eth(min(wb, SLOTS * cap))} | {name} | "
+                    + " | ".join(cells)
+                    + " |"
+                )
+    out += ["", "Sign changes:"] + [
+        f"- {label}, {name}, d{d} / {int(share * 100)}%" for label, name, d, share in flips
+    ]
+    print("\n".join(out))
+
+
 if __name__ == "__main__":
     import sys
 
-    main_block_bound() if sys.argv[1:] == ["block-bound"] else main()
+    modes = {"block-bound": main_block_bound, "candidates": main_candidates}
+    modes.get(" ".join(sys.argv[1:]), main)()
