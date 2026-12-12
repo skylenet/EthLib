@@ -72,13 +72,17 @@ def block_whistleblower(n_p, slashed=SLASHED_PER_BLOCK):
     return n_p * slashed * (MAX_EFFECTIVE_BALANCE_PQ // WHISTLEBLOWER_REWARD_QUOTIENT)
 
 
-def gain_loss(groups, churn, core_joining, n_p=SLOTS, pin=False, block=None, cap=None):
+def gain_loss(
+    groups, churn, core_joining, n_p=SLOTS, pin=False, block=None, cap=None, joining=0, parts=None
+):
     """
     The `gain` and `loss` of `quorumReserve` from PQ, at `nP = n_p` blocks counted.
 
     `pin` reads the pin-only orbit scale. `block`, if set, is the number of keys a PQ block
     can slash, and the whistleblower term is the smaller of the stake and per-block bounds.
     `cap`, if set, caps a block's whistleblower reward in Gwei, the same way.
+    `joining` is `joiningStake` in Gwei: the keys active at E + 1 and not at E.
+    `parts`, if a dict, receives the terms of `gain` and `loss`.
     """
     stake = sum(g["n"] * g["eff"] for g in groups)
     rate = per_increment(stake)
@@ -109,11 +113,25 @@ def gain_loss(groups, churn, core_joining, n_p=SLOTS, pin=False, block=None, cap
     transfers = churn + proposer + whistleblower
     # 16 pending deposits, 32 proposers; 16 withdrawals and 2 consolidation requests per payload.
     debited = 18 * n_p
-    gain = core_joining + (
-        (48 + debited) * UPWARD_BAND + debited * credit_max + crossing + transfers
+    gain = (
+        joining
+        + core_joining
+        + ((48 + debited) * UPWARD_BAND + debited * credit_max + crossing + transfers)
     )
     mask = min(proposer, 8 * (8192 - 32) * GWEI)
     loss = falls + n_p * (INC + 2 * DOWNWARD_BAND) + mask
+    if parts is not None:
+        parts.update(
+            joining=joining,
+            core_joining=core_joining,
+            bands=(48 + debited) * UPWARD_BAND + debited * credit_max + crossing,
+            churn=churn,
+            proposer=proposer,
+            whistleblower=whistleblower,
+            falls=falls,
+            slots=n_p * (INC + 2 * DOWNWARD_BAND),
+            mask=mask,
+        )
     return gain, loss
 
 
@@ -458,8 +476,145 @@ def main_candidates():
     print("\n".join(out))
 
 
+def exit_envelope(depth):
+    """`pinExitEnvelope config preset depth` on mainnet, in ETH."""
+    return depth * (2048 + 1024) + 2 * 8192
+
+
+def admit_bound(depth):
+    """
+    What one branch's core updates can admit over `depth` epochs, in ETH.
+
+    The opening bank, the core entry churn and the departures, as `pinCoreCharge` counts them.
+    """
+    return 8192 + depth * 512 + exit_envelope(depth)
+
+
+def reach_joining(joining, depth, in_next_core=0):
+    """
+    Pq-orbit-swarm task 329's tightened `joining`, in Gwei, for joiners that activate at E + 1.
+
+    From PQ the quorum counts the core alone (`justificationVoters`, `get_fork_choice_indices`).
+    At depth 2 the finalized epoch is E, so core(E) and core(E + 1) are fixed before the split
+    and the call holds them: a joiner counts only if it is in core(E + 1) there.
+    From depth 3 a branch writes core(E + 1) after the split, and any unslashed joiner that is not
+    exiting is a candidate, so only the branch's entry budget bounds the joiners it can count.
+    """
+    if depth <= 2:
+        return min(joining, in_next_core)
+    return min(joining, admit_bound(depth) * GWEI)
+
+
+# The joiners priced: none, a steady queue of 128 ETH of 32 ETH keys, one 8,192 ETH key at E + 1.
+JOINERS = [("no joiner", 0), ("128 ETH/epoch queue", 128 * GWEI), ("8,192 ETH at E+1", 8192 * GWEI)]
+# The combinations: tightened joining, and the whistleblower reward from PQ as a cap per block.
+COMBOS = [
+    ("landed", False, None),
+    ("(b) reach", True, None),
+    ("WB 0", False, 0),
+    ("WB 32/block", False, 32 * GWEI),
+    ("(b) + WB 0", True, 0),
+    ("(b) + WB 32/block", True, 32 * GWEI),
+]
+
+
+def reach_layouts():
+    """Name, groups, churn, `coreJoining`, C0 and turnover of the rows task 329 prices."""
+    light, light_churn = free_seat_layout(32, 1)
+    seat = [group(6143, 160), group(1, 8192), group(N - 6144, 32)]
+    return [
+        ("Free seat, light orbit", light, light_churn, 8192 * GWEI, 982_880, 8192),
+        ("Free seat, 34.8M ETH active", seat, 128 * GWEI, 8192 * GWEI, 982_880, 8192),
+        ROWS[0],
+    ]
+
+
+def reach_slack(layout, depth, share, joining, tight, cap):
+    """The vote margin less the pin reserve on shape (a) with option (i), in Gwei."""
+    _, groups, churn, core_joining, core, turnover = layout
+    join = reach_joining(joining, depth) if tight else joining
+    gain, loss = gain_loss(groups, churn, core_joining, cap=cap, joining=join)
+    pin_gain, pin_loss = gain_loss(groups, churn, core_joining, pin=True, cap=cap, joining=join)
+    allow = shape_a(pin_gain, pin_loss, depth, 2 * gain + 3 * loss)
+    return (3 * share - 2) * core * GWEI - allow - (core_charge(depth) + turnover) * GWEI
+
+
+def attribution(depth):
+    """The free seat's terms at 34.8M ETH active on shape (a) with option (i), in Gwei."""
+    _, groups, churn, core_joining, core, turnover = reach_layouts()[1]
+    parts = {}
+    gain_loss(groups, churn, core_joining, pin=True, parts=parts)
+    g, l_ = 5 * depth - 7, 6 * depth - 10
+    rest = parts["core_joining"] + parts["bands"] + parts["churn"] + parts["proposer"]
+    return [
+        ("joining (no joiner)", g * parts["joining"]),
+        ("whistleblower", g * parts["whistleblower"]),
+        ("core joining", g * parts["core_joining"]),
+        (
+            "rest of gain: bands, credit maximum, deposit churn",
+            g * (parts["bands"] + parts["churn"]),
+        ),
+        ("rest of gain: proposer credit", g * parts["proposer"]),
+        ("loss", l_ * (parts["falls"] + parts["slots"] + parts["mask"])),
+        ("cohort, bridge and separator terms", 0),
+        ("core charge and turnover", (core_charge(depth) + turnover) * GWEI),
+        ("vote margin at 80%", -Fraction(4, 10) * core * GWEI),
+    ], rest
+
+
+def main_joining_reach():
+    """Print task 329's attribution and its table of joining and whistleblower combinations."""
+    grid = [(4, Fraction(8, 10)), (4, Fraction(9, 10)), (2, Fraction(8, 10)), (2, Fraction(9, 10))]
+    out = [
+        "# Joining reach and the whistleblower options (pq-orbit-swarm tasks 327 and 329)",
+        "",
+        "Output of `pin_allowance.py joining-reach`. ETH, exact to the Gwei, shape (a) with"
+        " option (i).",
+        "",
+        "## The free seat's allowance at 34.8M ETH active, by term",
+        "",
+        "| Term | d4 | d2 |",
+        "|---|---:|---:|",
+    ]
+    for (name, four), (_, two) in zip(attribution(4)[0], attribution(2)[0], strict=True):
+        out.append(f"| {name} | {eth(four)} | {eth(two)} |")
+    out += [
+        "",
+        "## Margins: each combination beside the landed rule; ⇄ marks a sign change",
+        "",
+        "| Row | Joiner | Cell | " + " | ".join(name for name, _, _ in COMBOS) + " |",
+        "|---|---|---|" + "---:|" * len(COMBOS),
+    ]
+    flips = []
+    for layout in reach_layouts():
+        for joiner, joining in JOINERS:
+            for depth, share in grid:
+                cells = []
+                landed = reach_slack(layout, depth, share, joining, False, None)
+                for name, tight, cap in COMBOS:
+                    value = reach_slack(layout, depth, share, joining, tight, cap)
+                    mark = ""
+                    if (landed >= 0) != (value >= 0):
+                        mark = " ⇄"
+                        flips.append(
+                            f"{layout[0]}, {joiner}, d{depth} / {int(share * 100)}%, {name}"
+                        )
+                    cells.append(eth(value) + mark)
+                out.append(
+                    f"| {layout[0]} | {joiner} | d{depth} / {int(share * 100)}% | "
+                    + " | ".join(cells)
+                    + " |"
+                )
+    out += ["", f"Sign changes: {len(flips)}."] + [f"- {flip}" for flip in flips]
+    print("\n".join(out))
+
+
 if __name__ == "__main__":
     import sys
 
-    modes = {"block-bound": main_block_bound, "candidates": main_candidates}
+    modes = {
+        "block-bound": main_block_bound,
+        "candidates": main_candidates,
+        "joining-reach": main_joining_reach,
+    }
     modes.get(" ".join(sys.argv[1:]), main)()
