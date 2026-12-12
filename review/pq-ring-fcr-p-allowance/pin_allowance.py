@@ -609,6 +609,71 @@ def main_joining_reach():
     print("\n".join(out))
 
 
+def topup_bound(depth):
+    """
+    The top-ups a scheduled key can apply between `fin` and the last end read, in Gwei.
+
+    Pending deposits apply only in epoch transitions, d − 2 of them between `fin` (epoch E + 2 − d)
+    and the end of E, each within `MAX_PER_EPOCH_ACTIVATION_CHURN_LIMIT_GLOAS` = 256 ETH,
+    with no carry in these rows.
+    """
+    return max(0, depth - 2) * 256 * GWEI
+
+
+# Scheduled at `fin`: effective balance at `fin` and room below the key's cap, per end, in Gwei.
+SCHEDULED = [
+    ("nothing scheduled", 0, 0),
+    ("128 ETH/epoch queue (32 ETH, 0x01)", 128 * GWEI, 0),
+    ("8,192 ETH key at E+1", 8192 * GWEI, 0),
+]
+
+
+def main_joining_fin():
+    """Print the free seat with `joining` read at `fin` as the activations scheduled there."""
+    grid = [(4, Fraction(8, 10)), (4, Fraction(9, 10)), (2, Fraction(8, 10)), (2, Fraction(9, 10))]
+    rules = [
+        ("today's joining", lambda s, room, d: s),
+        (
+            "at fin, top-ups to the cap",
+            lambda s, room, d: s + min(room, topup_bound(d) if s else 0),
+        ),
+        ("at fin, top-ups uncapped", lambda s, room, d: s + (topup_bound(d) if s else 0)),
+    ]
+    out = [
+        "# `joining` read at `fin` (pq-orbit-swarm task 329)",
+        "",
+        "Output of `pin_allowance.py joining-fin`. ETH, exact to the Gwei, shape (a) with"
+        " option (i).",
+        "⇄ marks a sign change against today's joining with today's whistleblower credit.",
+        "",
+        "| Row | Scheduled | Whistleblower | Cell | " + " | ".join(r[0] for r in rules) + " |",
+        "|---|---|---|---|" + "---:|" * len(rules),
+    ]
+    flips = []
+    for layout in reach_layouts()[:2]:
+        for name, stake, room in SCHEDULED:
+            for wb, cap in (("today", None), ("zero", 0)):
+                for depth, share in grid:
+                    base = reach_slack(layout, depth, share, stake, False, None)
+                    cells = []
+                    for rule, joining in rules:
+                        value = reach_slack(
+                            layout, depth, share, joining(stake, room, depth), False, cap
+                        )
+                        mark = ""
+                        if (base >= 0) != (value >= 0):
+                            mark = " ⇄"
+                            flips.append(f"{layout[0]}, {name}, WB {wb}, d{depth}, {rule}")
+                        cells.append(eth(value) + mark)
+                    out.append(
+                        f"| {layout[0]} | {name} | {wb} | d{depth} / {int(share * 100)}% | "
+                        + " | ".join(cells)
+                        + " |"
+                    )
+    out += ["", f"Sign changes: {len(flips)}."] + [f"- {flip}" for flip in flips]
+    print("\n".join(out))
+
+
 if __name__ == "__main__":
     import sys
 
@@ -616,5 +681,6 @@ if __name__ == "__main__":
         "block-bound": main_block_bound,
         "candidates": main_candidates,
         "joining-reach": main_joining_reach,
+        "joining-fin": main_joining_fin,
     }
     modes.get(" ".join(sys.argv[1:]), main)()
