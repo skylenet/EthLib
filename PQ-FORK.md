@@ -244,8 +244,8 @@ All statements are new, so none changes an old one.
 ## An overwrite, exit or slash cancels only its owner's entry (mass consolidation: Cancellation)
 
 `MassConsolidation/Cancellation.lean` (namespace `MassConsolidation.Ranked`) proves how the steps that drop a validator PQ registration act on the stored entries at consensus-specs `pq-orbit-consolidations` d6491af02 (heze/beacon-chain.md:315–400 and 725–792).
-An overwrite replaces its owner's entry (`store`, Admission), and an exit, a slashing or a queued consolidation swap-removes it (`cancel`).
-Every entry of another owner stays, so an incoming consolidation entry goes stale when its target writes other data or leaves, and nothing marks it.
+An overwrite replaces its owner's entry (`store`, Admission). Queueing a consolidation cancels the source's entry (`cancel`, a swap-remove). Exit and slashing cancel it only if the validator had not already started to exit.
+Every entry of another owner stays, so an incoming consolidation entry goes stale when its target writes other data or starts to exit, including through a slashing, and nothing marks it.
 A still-eligible target can restore the stored match, without a request from the entry's source, but only if its request with the old data and threshold is admitted. Another self-owner may have claimed its old key in the meantime, and a target that has started to exit fails the request's exit check.
 A stored match (`matched`) is the Heze consolidation guard, not the PQ merge test: the merge also drops a self-entry whose key is a legacy key, and with repeated self-entries it takes the last eligible one.
 All statements are new, so none changes an old one.

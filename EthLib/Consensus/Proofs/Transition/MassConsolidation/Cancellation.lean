@@ -7,17 +7,21 @@ import EthLib.Consensus.Proofs.Transition.Requests
 /-!
 # Cancellation of a registration, from Heze until PQ
 
-An overwrite, an exit, a slashing or a queued consolidation changes only the entry of its owner.
+An overwrite, an exit, a slashing or a queued consolidation changes at most the entry of its owner.
 
 See heze/beacon-chain.md:315–400 and 725–792 at d6491af02.
 
 An overwrite replaces that entry exactly (`store`, from Admission).
 
-The other three swap-remove it (`cancel`).
+Queueing a consolidation cancels the source's entry (`cancel`, a swap-remove).
+
+Exit and slashing cancel it only if the validator had not already started to exit.
 
 Every entry of another owner stays, including each consolidation entry that names the owner.
 
-So a consolidation entry goes stale when its target writes other data, exits or is slashed.
+So a consolidation entry goes stale when its target writes other data, or starts to exit.
+
+A slashing of a target that had not started to exit does too; one already exiting changes nothing.
 
 Nothing marks it. An admitted self-write of the same data and threshold by the target restores it.
 -/
