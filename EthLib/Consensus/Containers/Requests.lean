@@ -156,7 +156,7 @@ structure ValidatorPQRegistrationRequest where
   /-- The key of the validator that registers. -/
   sourcePubkey : BLSPubkey
   /-- The PQ data to register. -/
-  pqData : Vector UInt8 72
+  pqData : Vector UInt8 80
   /-- The key of the validator that the source names: itself, or the target it consolidates into. -/
   targetPubkey : BLSPubkey
   /-- A custom sweep threshold, as an SSZ `Uint16`. -/
@@ -184,7 +184,7 @@ structure ValidatorPQRegistration where
   /-- The validator itself, or the target that it consolidates into. -/
   targetIndex : ValidatorIndex
   /-- The registered PQ data. -/
-  pqData : Vector UInt8 72
+  pqData : Vector UInt8 80
   /-- The registered sweep threshold. -/
   sweepThreshold : UInt16
   /-- The slot in which the registration was last written. -/
@@ -206,7 +206,7 @@ structure BuilderPQRegistrationRequest where
   /-- The key of the builder. -/
   builderPubkey : BLSPubkey
   /-- The PQ data to register. -/
-  pqData : Vector UInt8 36
+  pqData : Vector UInt8 40
   deriving DecidableEq, Repr
 
 instance : SszType BuilderPQRegistrationRequest :=
@@ -224,7 +224,7 @@ structure BuilderPQRegistration where
   /-- The key of the builder. -/
   builderPubkey : BLSPubkey
   /-- The registered PQ data. -/
-  pqData : Vector UInt8 36
+  pqData : Vector UInt8 40
   /-- The slot in which the registration was last written. -/
   slot : Slot
   deriving DecidableEq, Repr
